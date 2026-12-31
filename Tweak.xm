@@ -539,6 +539,8 @@ static void FBCategoryComplete(AVAudioSession *session, FBAudioDecision decision
                 gExternalDeepLinkPlaybackObserved = YES;
             if (gStoryOpenIntentUntil.load() > gLastExclusivePlayback.load() && !FBStoryViewerVisible())
                 gStoryOpenPlaybackObserved = YES;
+            if (strcmp(decision.reason, "resume") == 0 && FBStoryViewerVisible() && !gStoryMuteObserved)
+                gStoryAudioIntentActive = true;
             FBStoryIntentPlaybackAllowed();
         }
     } else if (ok && FBIsAmbient(session.category)) {
@@ -666,6 +668,17 @@ static void FBDidEnterBackground(NSNotification *note) {
         }
     });
 }
+static void FBWillEnterForeground(NSNotification *note) {
+    (void)note;
+    // Universal links and the returning player can request Playback during
+    // foreground transition, before didBecomeActive. Cancel pending release.
+    ++gBackgroundGeneration;
+    gAppActive = true;
+    FBInstallLateHooks();
+    if (gExclusiveBeforeResignActive && !FBSessionExclusive(AVAudioSession.sharedInstance))
+        gResumeExclusiveIntentUntil = NSProcessInfo.processInfo.systemUptime + 2.0;
+    FBLog(@"APP willEnterForeground");
+}
 static void FBDidBecomeActive(NSNotification *note) {
     (void)note;
     gAppActive = true;
@@ -734,12 +747,16 @@ static void hVCViewDidAppear(UIViewController *vc, SEL cmd, BOOL animated) {
               name, parent, presenting, navTop, (int)gAllowedExclusivePlayback.load());
         // A cold-start Home appearance is not a media exit. Inbound intent
         // may already be armed while the media destination is being resolved.
-        if (gAllowedExclusivePlayback || FBSessionExclusive(AVAudioSession.sharedInstance) || gMediaControllerAppearedAfterPlayback)
+        NSTimeInterval now = NSProcessInfo.processInfo.systemUptime;
+        BOOL routing = (gInboundReelIntentUntil > now || gExternalDeepLinkIntentUntil > now) &&
+                       !gMediaControllerAppearedAfterPlayback;
+        if (!routing && (gAllowedExclusivePlayback || FBSessionExclusive(AVAudioSession.sharedInstance) || gMediaControllerAppearedAfterPlayback))
             FBReleaseOnNewsFeedReturn(@"FBNewsFeedViewController viewDidAppear");
         return;
     }
 
-    if (!gAllowedExclusivePlayback || !FBInterestingControllerName(name)) return;
+    if (!FBInterestingControllerName(name)) return;
+    if (!gAllowedExclusivePlayback && !gIntentExclusive) return;
 
     gMediaControllerAppearedAfterPlayback = YES;
 
@@ -861,6 +878,17 @@ static void InitFBAudioFix(void) {
                     usingBlock:^(NSNotification *note) {
             FBDidEnterBackground(note);
         }];
+        [nc addObserverForName:UIApplicationWillEnterForegroundNotification
+                         object:nil
+                          queue:NSOperationQueue.mainQueue
+                     usingBlock:^(NSNotification *note) {
+             FBWillEnterForeground(note);
+         }];
+        [nc addObserverForName:UIApplicationDidFinishLaunchingNotification
+                         object:nil queue:NSOperationQueue.mainQueue
+                     usingBlock:^(__unused NSNotification *note) {
+             FBInstallLateHooks();
+         }];
         [nc addObserverForName:UIApplicationDidBecomeActiveNotification
                         object:nil
                          queue:NSOperationQueue.mainQueue
