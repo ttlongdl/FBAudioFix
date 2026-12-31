@@ -4,7 +4,7 @@
 ![Platform](https://img.shields.io/badge/iOS-17.0%2B-blue)
 ![Theos](https://img.shields.io/badge/Theos-rootless-informational)
 
-**FBAudioFix v0.3.20** is a standalone iOS tweak that manages Facebook's audio-session behavior so passive autoplay does not unnecessarily interrupt music, podcasts, or YouTube playing in another app.
+**FBAudioFix v0.3.21 (experimental)** is a standalone iOS tweak that manages Facebook's audio-session behavior so passive autoplay does not unnecessarily interrupt music, podcasts, or YouTube playing in another app.
 
 The goal is simple: **passive Facebook playback should leave other audio alone; intentional Facebook playback should be allowed to take audio focus.**
 
@@ -49,6 +49,15 @@ make package THEOS_PACKAGE_SCHEME=rootless
 ```
 
 The resulting `iphoneos-arm64` DEB is written to `packages/`. Source builds use `Tweak.xm` and target Facebook as the injection process.
+
+## v0.3.21 experimental changes
+
+- All four category overloads use one decision and record actual resulting category/options and errors, with nested-call protection.
+- Explicit media windows (including video links) use the same exclusive policy and remove mixing/ducking flags. Static photos and generic taps do not grant focus.
+- Passive Playback requests are rewritten to Ambient with a compatible default mode/route, not reported as synthetic success.
+- Native PiP active/committing protection (no forced background playback or changes to Facebook Plus). Background release is conditional; explicit media resume is bounded.
+- Portable policy tests: `c++ -std=c++11 -Wall -Wextra -Werror tests/audio_policy_test.cpp -o /tmp/fbaudio-policy && /tmp/fbaudio-policy`.
+- Device QA: [TESTING-0.3.21.md](TESTING-0.3.21.md). This branch is not a stable release; all iOS runtime behaviors require testing.
 
 ## v0.3.20 release notes
 
