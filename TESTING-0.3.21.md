@@ -1,6 +1,6 @@
 # FBAudioFix 0.3.21 Experimental — ordered QA protocol
 
-This branch tests whether generic taps (especially static photos) accidentally authorize exclusive Facebook Playback while YouTube is playing.
+This branch retains the static-photo experiment and adds a unified category policy, verified category results, scoped video-link intent and native PiP protection. Build from a clean IPA or install exactly one DEB; older injected audio modules must not be loaded.
 
 ## Before starting
 - Keep YouTube playing continuously in the background; start Facebook on News Feed.
@@ -31,9 +31,16 @@ This branch tests whether generic taps (especially static photos) accidentally a
 ## What to look for in logs
 - `TAP confirmed`, `PHOTO TAP diagnostic nonMedia=YES`
 - `FEED VIDEO OPEN intent armed`, `REELS TAB media intent`, `STORY OPEN tileTap`
-- `DECISION suppress reason=noExplicitMediaIntent` while `otherAudio=YES` for static photos / generic taps
-- `DECISION allow` for deliberate video / Reels / Story actions
-- `Playback ALLOW` or `Playback SUPPRESS` after each action
+- `DECISION policy=yield reason=passiveOtherAudio` (or `postReleaseGuard`) while `otherAudio=1` for static photos / generic taps
+- `DECISION policy=exclusive` for deliberate video / Reels / Story actions
+- `SESSION setter=... policy=... actual=... actualOptions=... exclusive=... ok=...`; inspect `SESSION MISMATCH` and any `ok=0` (actual setter failures)
+
+## Run E — PiP and quality isolation
+11. **E1**: Disable Facebook Plus PiP, force-close, retest B2/A2/C2 and background/foreground.
+12. **E2**: Enable PiP, force-close, open a Reel and manually enter PiP; check audio continues when actually active, and ordinary non-PiP background playback releases focus. Test closing PiP and returning to Home.
+13. **E3**: Repeat B2 and C2 with Force Maximum Quality disabled, then enabled, keeping PiP off. Log actual setters and note whether both apps are audible.
+14. **E4**: Test same-video reopen within 1.5 seconds, external links from Safari/Messenger with slow loading, then return Home and tap a static photo. Retry with YouTube already playing.
+15. **E5**: On a device without Facebook Plus, run A–D to verify standalone behavior. Verify logs show only a single `DIAGNOSTIC START version=0.3.21-audio-policy` per process.
 
 **Expected:** A1/A3/B1/B3/B4 should not interrupt YouTube. A2/B2/C1/C2 should preserve intended Facebook media audio, and B2 rapid reopen must not cause unwanted simultaneous YouTube + Facebook audio.
 
