@@ -2,6 +2,10 @@
 #import <UIKit/UIKit.h>
 #import <AVFoundation/AVFoundation.h>
 #import <objc/runtime.h>
+#import <objc/message.h>
+#include <atomic>
+#include <cstring>
+#include "AudioFocusPolicy.h"
 #import <substrate.h>
 #import <math.h>
 #import <stdarg.h>
@@ -45,34 +49,42 @@ static void FBLog(NSString *format, ...) {
 }
 
 static __weak UIViewController *gStoryProbeViewer = nil;
-static BOOL gStoryAudioIntentActive = NO;
+static std::atomic<bool> gStoryVisibleSnapshot{false};
+static std::atomic<bool> gAppActive{true};
+static std::atomic<bool> gPiPHoldingAudio{false};
+static NSUInteger gBackgroundGeneration = 0;
+static void FBInstallLateHooks(void);
+static BOOL FBStoryIntentTapRecent(void);
+static void FBStoryIntentClear(NSString *reason);
+static std::atomic<bool> gStoryAudioIntentActive{false};
 static BOOL FBStoryViewerVisible(void);
-static NSTimeInterval gStoryEntryIntentUntil = 0.0;
-static BOOL gStoryMuteObserved = NO;
+static std::atomic<double> gStoryEntryIntentUntil{0.0};
+static std::atomic<bool> gStoryMuteObserved{false};
 // v2.1: Story tile tap may trigger Playback before viewer viewDidAppear.
-static NSTimeInterval gStoryOpenIntentUntil = 0.0;
-static BOOL gStoryOpenPlaybackObserved = NO;
+static std::atomic<double> gStoryOpenIntentUntil{0.0};
+static std::atomic<bool> gStoryOpenPlaybackObserved{false};
 
-static NSTimeInterval gLastConfirmedTap = 0.0;
 // Experimental: generic touches are diagnostic only, not proof of media playback intent.
-static NSTimeInterval gPhotoTapUntil = 0.0;
-static NSTimeInterval gReelsIntentUntil = 0.0;
+static std::atomic<double> gPhotoTapUntil{0.0};
+static std::atomic<double> gReelsIntentUntil{0.0};
 // Explicit Feed video taps may bypass the short post-release autoplay guard.
-static NSTimeInterval gFeedVideoOpenIntentUntil = 0.0;
+static std::atomic<double> gFeedVideoOpenIntentUntil{0.0};
 static NSMapTable<UITouch *, NSValue *> *gTouchStarts = nil;
 static NSMapTable<UITouch *, NSNumber *> *gTouchStartTimes = nil;
-static BOOL gAllowedExclusivePlayback = NO;
-static NSTimeInterval gLastExclusivePlayback = 0.0;
-static NSTimeInterval gSuppressPlaybackUntil = 0.0;
-static BOOL gMediaControllerAppearedAfterPlayback = NO;
-static BOOL gExclusiveBeforeResignActive = NO;
-static BOOL gEnteredBackgroundAfterResign = NO;
-static NSTimeInterval gResumeExclusiveIntentUntil = 0.0;
-static NSTimeInterval gExternalDeepLinkIntentUntil = 0.0;
-static BOOL gExternalDeepLinkPlaybackObserved = NO;
-static NSTimeInterval gInboundReelIntentUntil = 0.0;
+static std::atomic<bool> gAllowedExclusivePlayback{false};
+static std::atomic<bool> gIntentExclusive{false};
+static std::atomic<double> gLastExclusivePlayback{0.0};
+static std::atomic<double> gSuppressPlaybackUntil{0.0};
+static std::atomic<bool> gMediaControllerAppearedAfterPlayback{false};
+static std::atomic<bool> gExclusiveBeforeResignActive{false};
+static std::atomic<bool> gEnteredBackgroundAfterResign{false};
+static std::atomic<double> gResumeExclusiveIntentUntil{0.0};
+static std::atomic<double> gExternalDeepLinkIntentUntil{0.0};
+static std::atomic<bool> gExternalDeepLinkPlaybackObserved{false};
+static std::atomic<double> gInboundReelIntentUntil{0.0};
 static BOOL (*oContinueUserActivity)(id, SEL, UIApplication *, NSUserActivity *, id) = NULL;
 static BOOL (*oOpenURLWithOptions)(id, SEL, UIApplication *, NSURL *, NSDictionary *) = NULL;
+static BOOL FBAudioURLLooksLikeReel(NSURL *url);
 static BOOL hOpenURLWithOptions(id delegate, SEL cmd, UIApplication *app,
                                 NSURL *url, NSDictionary *options) {
     NSString *scheme = url.scheme.lowercaseString ?: @"(none)";
@@ -89,17 +101,44 @@ static BOOL hOpenURLWithOptions(id delegate, SEL cmd, UIApplication *app,
         gInboundReelIntentUntil = NSProcessInfo.processInfo.systemUptime + 12.0;
         FBLog(@"INBOUND VIDEO openURL intent=12s host=%@ path=%@", host, path);
     }
+    if (FBAudioURLLooksLikeReel(url)) {
+        gInboundReelIntentUntil = NSProcessInfo.processInfo.systemUptime + 12.0;
+        FBLog(@"INBOUND VIDEO route intent=12s");
+    }
     return oOpenURLWithOptions(delegate, cmd, app, url, options);
 }
 
 static BOOL FBAudioURLLooksLikeReel(NSURL *url) {
-    NSString *host = url.host.lowercaseString ?: @"";
-    if (!([host isEqualToString:@"facebook.com"] || [host hasSuffix:@".facebook.com"] ||
-          [host isEqualToString:@"fb.watch"] || [host isEqualToString:@"fbwat.ch"])) return NO;
-    NSString *path = url.path.lowercaseString ?: @"";
-    return [path containsString:@"/reel/"] || [path containsString:@"/reels/"] ||
-           [path containsString:@"/share/r/"] || [path containsString:@"/watch/"] ||
-           [path containsString:@"/videos/"];
+    // Recognize bridge/FaceWeb/LinkShim before another hook normalizes it.
+    for (NSUInteger depth = 0; url && depth < 3; ++depth) {
+        NSString *scheme = url.scheme.lowercaseString ?: @"";
+        NSString *host = url.host.lowercaseString ?: @"";
+        NSString *path = url.path.lowercaseString ?: @"";
+        BOOL facebookHost = [host isEqualToString:@"facebook.com"] || [host hasSuffix:@".facebook.com"];
+        if ([scheme isEqualToString:@"fb"] && [host isEqualToString:@"fullscreen_video"] && path.length > 1) return YES;
+        BOOL bridge = [scheme isEqualToString:@"fb"] &&
+            [@[@"fbplusbridge", @"faceweb", @"facewebmodal", @"web"] containsObject:host];
+        BOOL web = [scheme isEqualToString:@"https"] || [scheme isEqualToString:@"http"];
+        BOOL shim = web && facebookHost && ([path isEqualToString:@"/l.php"] || [path hasPrefix:@"/l/"]);
+        if (bridge || shim) {
+            NSURL *inner = nil;
+            for (NSURLQueryItem *item in [NSURLComponents componentsWithURL:url resolvingAgainstBaseURL:NO].queryItems) {
+                if ([@[@"url", @"href", @"u"] containsObject:item.name.lowercaseString] && item.value.length) {
+                    inner = [NSURL URLWithString:item.value];
+                    break;
+                }
+            }
+            url = inner;
+            continue;
+        }
+        if (!web) return NO;
+        if ([host isEqualToString:@"fb.watch"] || [host isEqualToString:@"fbwat.ch"]) return path.length > 1;
+        if (!facebookHost) return NO;
+        return [path containsString:@"/reel/"] || [path containsString:@"/reels/"] ||
+            [path containsString:@"/share/r/"] || [path containsString:@"/share/v/"] ||
+            [path containsString:@"/watch/"] || [path isEqualToString:@"/watch"] || [path containsString:@"/videos/"];
+    }
+    return NO;
 }
 static BOOL hContinueUserActivity(id delegate, SEL cmd, UIApplication *app,
                                   NSUserActivity *activity, id restorationHandler) {
@@ -133,108 +172,79 @@ static inline BOOL FBIsAmbient(AVAudioSessionCategory category) {
     return [category isEqualToString:AVAudioSessionCategoryAmbient];
 }
 
-static inline BOOL FBRecentConfirmedTap(void) {
-    NSTimeInterval now = NSProcessInfo.processInfo.systemUptime;
-    return gLastConfirmedTap > 0.0 && (now - gLastConfirmedTap) <= 0.85;
-}
-
-static inline BOOL FBExplicitMediaTapActive(void) {
-    NSTimeInterval now = NSProcessInfo.processInfo.systemUptime;
-    return (gFeedVideoOpenIntentUntil > now && FBRecentConfirmedTap()) ||
-           (gReelsIntentUntil > now) ||
-           (gStoryOpenIntentUntil > now) ||
-           (gStoryAudioIntentActive && FBStoryViewerVisible()) ||
-           (gStoryEntryIntentUntil > now && FBStoryViewerVisible());
-}
-
-static inline BOOL FBExternalDeepLinkWindowActive(void) {
-    return NSProcessInfo.processInfo.systemUptime < gExternalDeepLinkIntentUntil;
-}
-
 static void FBExternalDeepLinkDidOpen(NSNotification *note) {
-    (void)note;
+    id candidate = note.userInfo[@"url"] ?: note.object;
+    NSURL *url = [candidate isKindOfClass:NSURL.class] ? candidate :
+        ([candidate isKindOfClass:NSString.class] ? [NSURL URLWithString:candidate] : nil);
+    if (!FBAudioURLLooksLikeReel(url)) {
+        FBLog(@"DEEPLINK notification ignored (no recognized video URL)");
+        return;
+    }
     gExternalDeepLinkIntentUntil = NSProcessInfo.processInfo.systemUptime + 6.0;
     gExternalDeepLinkPlaybackObserved = NO;
-    FBLog(@"DEEPLINK received window=6s");
 }
-
 static inline BOOL FBPostReleaseGuardActive(void) {
     return NSProcessInfo.processInfo.systemUptime < gSuppressPlaybackUntil;
 }
-
 static inline void FBArmPostReleaseGuard(NSTimeInterval seconds) {
     gSuppressPlaybackUntil = NSProcessInfo.processInfo.systemUptime + seconds;
 }
+static void FBClearMediaIntent(void) {
 
-static inline BOOL FBShouldSuppressPlayback(AVAudioSession *session,
-                                            AVAudioSessionCategory requestedCategory) {
-    if (!FBIsPlayback(requestedCategory)) return NO;
-
+    gFeedVideoOpenIntentUntil = 0.0;
+    gReelsIntentUntil = 0.0;
+    gExternalDeepLinkIntentUntil = 0.0;
+    gInboundReelIntentUntil = 0.0;
+    gResumeExclusiveIntentUntil = 0.0;
+    gStoryOpenIntentUntil = 0.0;
+    gStoryEntryIntentUntil = 0.0;
+}
+// Ask the native manager only on main. An armed candidate is not active PiP.
+static BOOL FBReadPiPBool(id target, SEL selector) {
+    if (!target || ![target respondsToSelector:selector]) return NO;
+    NSMethodSignature *signature = [target methodSignatureForSelector:selector];
+    if (!signature || signature.numberOfArguments != 2 ||
+        (strcmp(signature.methodReturnType, @encode(BOOL)) != 0 &&
+         strcmp(signature.methodReturnType, "B") != 0 &&
+         strcmp(signature.methodReturnType, "c") != 0)) return NO;
+    return ((BOOL (*)(id, SEL))objc_msgSend)(target, selector);
+}
+static BOOL FBPiPProtectsAudio(void) {
+    if (![NSThread isMainThread]) return gPiPHoldingAudio.load();
+    BOOL holding = NO;
+    Class managerClass = NSClassFromString(@"_TtC23FBVideoPictureInPicture30FBVideoPictureInPictureManager");
+    SEL shared = @selector(shared);
+    if (managerClass && [managerClass respondsToSelector:shared]) {
+        NSMethodSignature *signature = [(id)managerClass methodSignatureForSelector:shared];
+        if (signature && signature.numberOfArguments == 2 && signature.methodReturnType[0] == '@') {
+            id manager = ((id (*)(id, SEL))objc_msgSend)(managerClass, shared);
+            holding = FBReadPiPBool(manager, @selector(isPictureInPictureActive)) ||
+                      FBReadPiPBool(manager, @selector(isPictureInPictureCommitting));
+        }
+    }
+    gPiPHoldingAudio = holding;
+    return holding;
+}
+static FBAudioDecision FBDecidePlayback(AVAudioSession *session) {
     NSTimeInterval now = NSProcessInfo.processInfo.systemUptime;
-    BOOL reelsIntent = gReelsIntentUntil > now;
-    BOOL resumeExclusiveIntent = gResumeExclusiveIntentUntil > now;
-    if (gInboundReelIntentUntil > now) {
-        gInboundReelIntentUntil = 0.0;
-        gLastConfirmedTap = now;
-        FBLog(@"DECISION allow reason=inboundReelUniversalLink otherAudio=%@", session.isOtherAudioPlaying ? @"YES" : @"NO");
-        return NO;
-    }
-    if (reelsIntent || resumeExclusiveIntent) {
-        FBLog(@"DECISION allow reason=%@ otherAudio=%@ category=%@", reelsIntent ? @"reelsIntent" : @"resumeIntent", session.isOtherAudioPlaying ? @"YES" : @"NO", requestedCategory);
-        return NO;
-    }
-
-    if (FBExternalDeepLinkWindowActive()) {
-        gExternalDeepLinkPlaybackObserved = YES;
-        gLastConfirmedTap = now;
-        gExternalDeepLinkIntentUntil = 0.0;
-        FBLog(@"DECISION allow reason=deepLink otherAudio=%@ category=%@", session.isOtherAudioPlaying ? @"YES" : @"NO", requestedCategory);
-        return NO;
-    }
-
-    if (FBPostReleaseGuardActive()) {
-        if (gFeedVideoOpenIntentUntil > now &&
-            FBRecentConfirmedTap() &&
-            UIApplication.sharedApplication.applicationState == UIApplicationStateActive) {
-            FBLog(@"FEED VIDEO OPEN allow reason=explicitVideoTapGuardBypass otherAudio=%@",
-                  session.isOtherAudioPlaying ? @"YES" : @"NO");
-            return NO;
-        }
-        if (gStoryOpenIntentUntil > now &&
-            UIApplication.sharedApplication.applicationState == UIApplicationStateActive) {
-            gStoryOpenPlaybackObserved = YES;
-            FBLog(@"STORY OPEN allow reason=tileTapGuardBypass otherAudio=%@",
-                  session.isOtherAudioPlaying ? @"YES" : @"NO");
-            return NO;
-        }
-        FBLog(@"DECISION suppress reason=postReleaseGuard");
-        return YES;
-    }
-
-    if (!gStoryAudioIntentActive && FBStoryViewerVisible() &&
-        !gStoryMuteObserved && gStoryEntryIntentUntil > now) {
-        FBLog(@"STORY INTENT allow reason=entryPlayback otherAudio=%@",
-              session.isOtherAudioPlaying ? @"YES" : @"NO");
-        return NO;
-    }
-
-    if (gStoryAudioIntentActive && FBStoryViewerVisible() &&
-        UIApplication.sharedApplication.applicationState == UIApplicationStateActive) {
-        FBLog(@"STORY INTENT allow reason=continuity otherAudio=%@",
-              session.isOtherAudioPlaying ? @"YES" : @"NO");
-        return NO;
-    }
-
-    BOOL explicitMedia = FBExplicitMediaTapActive();
-    BOOL suppress = session.isOtherAudioPlaying && !explicitMedia;
-    FBLog(@"DECISION %@ reason=%@ otherAudio=%@ recentTap=%@ mediaIntent=%@ photoTap=%@ category=%@",
-          suppress ? @"suppress" : @"allow",
-          suppress ? @"noExplicitMediaIntent" : @"explicitMediaIntentOrNoOtherAudio",
-          session.isOtherAudioPlaying ? @"YES" : @"NO",
-          FBRecentConfirmedTap() ? @"YES" : @"NO",
-          explicitMedia ? @"YES" : @"NO",
-          gPhotoTapUntil > now ? @"YES" : @"NO", requestedCategory);
-    return suppress;
+    BOOL storyVisible = FBStoryViewerVisible();
+    FBAudioInputs input{};
+    input.pip = FBPiPProtectsAudio();
+    input.appActive = gAppActive.load();
+    input.guard = FBPostReleaseGuardActive();
+    input.otherAudio = session.isOtherAudioPlaying;
+    input.inbound = gInboundReelIntentUntil > now || gExternalDeepLinkIntentUntil > now;
+    input.resume = gResumeExclusiveIntentUntil > now;
+    input.reels = gReelsIntentUntil > now;
+    input.feed = gFeedVideoOpenIntentUntil > now;
+    input.story = gStoryOpenIntentUntil > now ||
+        (storyVisible && (gStoryAudioIntentActive || FBStoryIntentTapRecent() ||
+          (!gStoryMuteObserved && gStoryEntryIntentUntil > now)));
+    FBAudioDecision decision = FBChooseAudio(input);
+    FBLog(@"DECISION policy=%s reason=%s otherAudio=%d active=%d guard=%d pip=%d photoTap=%d",
+          FBPolicyName(decision.policy), decision.reason, (int)input.otherAudio,
+          (int)input.appActive, (int)input.guard, (int)input.pip, (int)(gPhotoTapUntil > now));
+    return decision;
 }
 
 static NSString *FBViewChain(UIView *view) {
@@ -306,11 +316,14 @@ static void FBRecordTouchBegan(UITouch *touch) {
 
 // Phase 4: read-only, bounded Story mute-control discovery.
 // v1: explicit unmute intent scoped to the Story viewer; never inferred from swipes.
-static NSTimeInterval gStoryAudioLastTap = 0.0;
-static NSTimeInterval gStoryAudioLastPlayback = 0.0;
+static std::atomic<double> gStoryAudioLastTap{0.0};
+static std::atomic<double> gStoryAudioLastPlayback{0.0};
 static BOOL FBStoryViewerVisible(void) {
+    if (![NSThread isMainThread]) return gStoryVisibleSnapshot.load();
     UIViewController *viewer = gStoryProbeViewer;
-    return viewer && viewer.viewIfLoaded.window != nil;
+    BOOL visible = viewer && viewer.viewIfLoaded.window != nil;
+    gStoryVisibleSnapshot = visible;
+    return visible;
 }
 static void FBStoryIntentClear(NSString *reason) {
     if (gStoryAudioIntentActive)
@@ -330,11 +343,12 @@ static void FBStoryIntentPlaybackAllowed(void) {
     if (!FBStoryViewerVisible()) return;
     NSTimeInterval now = NSProcessInfo.processInfo.systemUptime;
     BOOL tapped = FBStoryIntentTapRecent();
-    BOOL entry = gStoryEntryIntentUntil > now && !gStoryMuteObserved;
+    BOOL entry = (gStoryEntryIntentUntil > now || gStoryOpenIntentUntil > now) && !gStoryMuteObserved;
     if (!tapped && !entry) return;
     if (!gStoryAudioIntentActive)
         FBLog(@"STORY INTENT arm reason=%@", tapped ? @"tapPlayback" : @"entryPlayback");
     gStoryEntryIntentUntil = 0.0;
+    gStoryOpenIntentUntil = 0.0;
     gStoryAudioIntentActive = YES;
     gStoryAudioLastPlayback = NSProcessInfo.processInfo.systemUptime;
 }
@@ -396,6 +410,7 @@ static void FBFinishTouch(UITouch *touch) {
             }
         }
         if (photoTap) {
+            FBClearMediaIntent();
             gPhotoTapUntil = NSProcessInfo.processInfo.systemUptime + 1.0;
             FBLog(@"PHOTO TAP diagnostic nonMedia=YES target=%@ chain=%@",
                   NSStringFromClass(targetView.class), FBViewChain(targetView));
@@ -434,7 +449,7 @@ static void FBFinishTouch(UITouch *touch) {
         if (FBIsBottomTabTap(targetView)) {
             if (FBIsReelsBottomTab(targetView)) {
                 NSTimeInterval now = NSProcessInfo.processInfo.systemUptime;
-                gLastConfirmedTap = now;
+
                 gReelsIntentUntil = now + 3.0;
                 FBLog(@"REELS TAB media intent duration=%.3f distance=%.1f target=%@ chain=%@",
                       duration,
@@ -442,7 +457,8 @@ static void FBFinishTouch(UITouch *touch) {
                       targetView ? NSStringFromClass([targetView class]) : @"(null)",
                       FBViewChain(targetView));
             } else {
-                gLastConfirmedTap = 0.0;
+                FBClearMediaIntent();
+                FBStoryIntentClear(@"tabNavigation");
                 FBLog(@"TAB TAP ignored duration=%.3f distance=%.1f target=%@ chain=%@",
                       duration,
                       sqrt(distanceSquared),
@@ -450,14 +466,15 @@ static void FBFinishTouch(UITouch *touch) {
                       FBViewChain(targetView));
             }
         } else if (FBIsMenuNavigationTap(targetView)) {
-            gLastConfirmedTap = 0.0;
+            FBClearMediaIntent();
+            FBStoryIntentClear(@"menuNavigation");
             FBLog(@"MENU TAP ignored duration=%.3f distance=%.1f target=%@ chain=%@",
                   duration,
                   sqrt(distanceSquared),
                   targetView ? NSStringFromClass([targetView class]) : @"(null)",
                   FBViewChain(targetView));
         } else {
-            gLastConfirmedTap = NSProcessInfo.processInfo.systemUptime;
+
             FBLog(@"TAP confirmed duration=%.3f distance=%.1f target=%@ chain=%@",
                   duration,
                   sqrt(distanceSquared),
@@ -484,199 +501,184 @@ static void hSendEvent(UIApplication *app, SEL cmd, UIEvent *event) {
     oSendEvent(app, cmd, event);
 }
 
+// A single policy and completion path across all four overloads. Nested
+// forwarding between Apple's setters must not decide or mutate intent twice.
+static thread_local unsigned gCategoryDepth = 0;
+struct FBCategoryScope {
+    FBCategoryScope() { ++gCategoryDepth; }
+    ~FBCategoryScope() { --gCategoryDepth; }
+};
+static constexpr AVAudioSessionCategoryOptions kMixingOptions =
+    AVAudioSessionCategoryOptionMixWithOthers |
+    AVAudioSessionCategoryOptionDuckOthers |
+    AVAudioSessionCategoryOptionInterruptSpokenAudioAndMixWithOthers;
+
+static BOOL FBSessionExclusive(AVAudioSession *session) {
+    return FBIsPlayback(session.category) && !(session.categoryOptions & kMixingOptions);
+}
+static FBAudioDecision FBCategoryDecision(AVAudioSession *session, AVAudioSessionCategory category) {
+    if (FBIsPlayback(category)) return FBDecidePlayback(session);
+    return {FBAudioPolicy::Preserve, "nonPlayback"};
+}
+static AVAudioSessionCategoryOptions FBCategoryOptionsFor(FBAudioDecision decision, AVAudioSessionCategoryOptions options) {
+    if (decision.policy == FBAudioPolicy::Yield) return 0;
+    if (decision.policy == FBAudioPolicy::Exclusive) return options & ~kMixingOptions;
+    return options;
+}
+static void FBCategoryComplete(AVAudioSession *session, FBAudioDecision decision,
+                               AVAudioSessionCategory requested, AVAudioSessionCategoryOptions requestedOptions,
+                               BOOL ok, NSError **error, const char *setter) {
+    BOOL exclusive = FBSessionExclusive(session);
+    gAllowedExclusivePlayback = exclusive;
+    if (!exclusive) gIntentExclusive = false;
+    if (ok && FBIsPlayback(requested) && decision.policy != FBAudioPolicy::Yield && exclusive) {
+        gLastExclusivePlayback = NSProcessInfo.processInfo.systemUptime;
+        if (decision.policy == FBAudioPolicy::Exclusive) {
+            gIntentExclusive = true;
+            if (gInboundReelIntentUntil.load() > gLastExclusivePlayback.load() || gExternalDeepLinkIntentUntil.load() > gLastExclusivePlayback.load())
+                gExternalDeepLinkPlaybackObserved = YES;
+            if (gStoryOpenIntentUntil.load() > gLastExclusivePlayback.load() && !FBStoryViewerVisible())
+                gStoryOpenPlaybackObserved = YES;
+            FBStoryIntentPlaybackAllowed();
+        }
+    } else if (ok && FBIsAmbient(session.category)) {
+        // The policy's own Ambient rewrite is not a user mute gesture.
+        if (FBIsAmbient(requested)) FBStoryIntentAmbientAllowed();
+    }
+    if (ok && decision.policy == FBAudioPolicy::Exclusive && !exclusive)
+        FBLog(@"SESSION MISMATCH explicit intent did not establish exclusive Playback");
+    FBLog(@"SESSION setter=%s policy=%s reason=%s requested=%@ requestedOptions=0x%lx actual=%@ actualOptions=0x%lx mode=%@ exclusive=%d otherAudio=%d ok=%d error=%@",
+          setter, FBPolicyName(decision.policy), decision.reason, requested,
+          (unsigned long)requestedOptions, session.category, (unsigned long)session.categoryOptions,
+          session.mode, (int)exclusive, (int)session.isOtherAudioPlaying, (int)ok,
+          (!ok && error && *error) ? *error : nil);
+}
 static BOOL hCategoryError(AVAudioSession *session, SEL cmd,
                            AVAudioSessionCategory category, NSError **error) {
-    if (FBShouldSuppressPlayback(session, category)) {
-        FBLog(@"Playback SUPPRESS setter=category1 otherAudio=YES recentTap=NO");
-        if (error) *error = nil;
-        return YES;
+    if (gCategoryDepth) return oCategoryError(session, cmd, category, error);
+    FBCategoryScope scope;
+    FBAudioDecision decision = FBCategoryDecision(session, category);
+    AVAudioSessionCategory effective = decision.policy == FBAudioPolicy::Yield ? AVAudioSessionCategoryAmbient : category;
+    BOOL ok;
+    if (decision.policy != FBAudioPolicy::Preserve && oCategoryOptions) {
+        // An explicit zero option mask makes intent exclusive even on the
+        // overload that has no options parameter. Ambient mixes inherently.
+        ok = oCategoryOptions(session, @selector(setCategory:withOptions:error:), effective, 0, error);
+    } else {
+        ok = oCategoryError(session, cmd, effective, error);
     }
-
-    if (FBIsPlayback(category)) {
-        FBStoryIntentPlaybackAllowed();
-        gAllowedExclusivePlayback = YES;
-        gLastExclusivePlayback = NSProcessInfo.processInfo.systemUptime;
-        gMediaControllerAppearedAfterPlayback = NO;
-        FBLog(@"Playback ALLOW setter=category1 otherAudio=%@ recentTap=%@",
-              session.isOtherAudioPlaying ? @"YES" : @"NO",
-              FBRecentConfirmedTap() ? @"YES" : @"NO");
-    } else if (FBIsAmbient(category)) {
-        gAllowedExclusivePlayback = NO;
-        gMediaControllerAppearedAfterPlayback = NO;
-        FBStoryIntentAmbientAllowed();
-        FBLog(@"Ambient ALLOW setter=category1");
-    }
-
-    return oCategoryError(session, cmd, category, error);
+    FBCategoryComplete(session, decision, category, 0, ok, error, "category1");
+    return ok;
 }
-
 static BOOL hCategoryOptions(AVAudioSession *session, SEL cmd,
                              AVAudioSessionCategory category,
-                             AVAudioSessionCategoryOptions options,
-                             NSError **error) {
-    if (FBShouldSuppressPlayback(session, category)) {
-        FBLog(@"Playback SUPPRESS setter=category2 guard=%@ otherAudio=%@ requestedOptions=0x%lx", FBPostReleaseGuardActive() ? @"YES" : @"NO", session.isOtherAudioPlaying ? @"YES" : @"NO",
-              (unsigned long)options);
-        if (error) *error = nil;
-        return YES;
-    }
-
-    if (FBIsPlayback(category)) {
-        FBStoryIntentPlaybackAllowed();
-        BOOL recentTap = FBRecentConfirmedTap();
-        gAllowedExclusivePlayback = YES;
-        gLastExclusivePlayback = NSProcessInfo.processInfo.systemUptime;
-        gMediaControllerAppearedAfterPlayback = NO;
-        if (FBExplicitMediaTapActive())
-            options &= ~AVAudioSessionCategoryOptionMixWithOthers;
-        FBLog(@"Playback ALLOW setter=category2 otherAudio=%@ recentTap=%@ finalOptions=0x%lx",
-              session.isOtherAudioPlaying ? @"YES" : @"NO",
-              recentTap ? @"YES" : @"NO",
-              (unsigned long)options);
-    } else if (FBIsAmbient(category)) {
-        gAllowedExclusivePlayback = NO;
-        gMediaControllerAppearedAfterPlayback = NO;
-        options |= AVAudioSessionCategoryOptionMixWithOthers;
-        FBStoryIntentAmbientAllowed();
-        FBLog(@"Ambient ALLOW setter=category2 finalOptions=0x%lx",
-              (unsigned long)options);
-    }
-
-    return oCategoryOptions(session, cmd, category, options, error);
+                             AVAudioSessionCategoryOptions options, NSError **error) {
+    if (gCategoryDepth) return oCategoryOptions(session, cmd, category, options, error);
+    FBCategoryScope scope;
+    FBAudioDecision decision = FBCategoryDecision(session, category);
+    AVAudioSessionCategory effective = decision.policy == FBAudioPolicy::Yield ? AVAudioSessionCategoryAmbient : category;
+    BOOL ok = oCategoryOptions(session, cmd, effective, FBCategoryOptionsFor(decision, options), error);
+    FBCategoryComplete(session, decision, category, options, ok, error, "category2");
+    return ok;
 }
-
 static BOOL hCategoryModeOptions(AVAudioSession *session, SEL cmd,
-                                 AVAudioSessionCategory category,
-                                 AVAudioSessionMode mode,
-                                 AVAudioSessionCategoryOptions options,
-                                 NSError **error) {
-    if (FBShouldSuppressPlayback(session, category)) {
-        FBLog(@"Playback SUPPRESS setter=categoryMode guard=%@ otherAudio=%@ requestedOptions=0x%lx", FBPostReleaseGuardActive() ? @"YES" : @"NO", session.isOtherAudioPlaying ? @"YES" : @"NO",
-              (unsigned long)options);
-        if (error) *error = nil;
-        return YES;
-    }
-
-    if (FBIsPlayback(category)) {
-        FBStoryIntentPlaybackAllowed();
-        BOOL recentTap = FBRecentConfirmedTap();
-        if (FBExplicitMediaTapActive())
-            options &= ~AVAudioSessionCategoryOptionMixWithOthers;
-        FBLog(@"Playback ALLOW setter=categoryMode otherAudio=%@ recentTap=%@ finalOptions=0x%lx",
-              session.isOtherAudioPlaying ? @"YES" : @"NO",
-              recentTap ? @"YES" : @"NO",
-              (unsigned long)options);
-    } else if (FBIsAmbient(category)) {
-        gAllowedExclusivePlayback = NO;
-        gMediaControllerAppearedAfterPlayback = NO;
-        options |= AVAudioSessionCategoryOptionMixWithOthers;
-        FBStoryIntentAmbientAllowed();
-        FBLog(@"Ambient ALLOW setter=categoryMode finalOptions=0x%lx",
-              (unsigned long)options);
-    }
-
-    return oCategoryModeOptions(session, cmd, category, mode, options, error);
+                                 AVAudioSessionCategory category, AVAudioSessionMode mode,
+                                 AVAudioSessionCategoryOptions options, NSError **error) {
+    if (gCategoryDepth) return oCategoryModeOptions(session, cmd, category, mode, options, error);
+    FBCategoryScope scope;
+    FBAudioDecision decision = FBCategoryDecision(session, category);
+    BOOL yield = decision.policy == FBAudioPolicy::Yield;
+    BOOL ok = oCategoryModeOptions(session, cmd, yield ? AVAudioSessionCategoryAmbient : category,
+                                   yield ? AVAudioSessionModeDefault : mode,
+                                   FBCategoryOptionsFor(decision, options), error);
+    FBCategoryComplete(session, decision, category, options, ok, error, "categoryMode");
+    return ok;
 }
-
 static BOOL hCategoryModeRouteOptions(AVAudioSession *session, SEL cmd,
-                                      AVAudioSessionCategory category,
-                                      AVAudioSessionMode mode,
+                                      AVAudioSessionCategory category, AVAudioSessionMode mode,
                                       AVAudioSessionRouteSharingPolicy policy,
-                                      AVAudioSessionCategoryOptions options,
-                                      NSError **error) {
-    if (FBShouldSuppressPlayback(session, category)) {
-        FBLog(@"Playback SUPPRESS setter=categoryModeRoute guard=%@ otherAudio=%@ requestedOptions=0x%lx", FBPostReleaseGuardActive() ? @"YES" : @"NO", session.isOtherAudioPlaying ? @"YES" : @"NO",
-              (unsigned long)options);
-        if (error) *error = nil;
-        return YES;
-    }
-
-    if (FBIsPlayback(category)) {
-        FBStoryIntentPlaybackAllowed();
-        BOOL recentTap = FBRecentConfirmedTap();
-        if (FBExplicitMediaTapActive())
-            options &= ~AVAudioSessionCategoryOptionMixWithOthers;
-        FBLog(@"Playback ALLOW setter=categoryModeRoute otherAudio=%@ recentTap=%@ finalOptions=0x%lx",
-              session.isOtherAudioPlaying ? @"YES" : @"NO",
-              recentTap ? @"YES" : @"NO",
-              (unsigned long)options);
-    } else if (FBIsAmbient(category)) {
-        gAllowedExclusivePlayback = NO;
-        gMediaControllerAppearedAfterPlayback = NO;
-        options |= AVAudioSessionCategoryOptionMixWithOthers;
-        FBStoryIntentAmbientAllowed();
-        FBLog(@"Ambient ALLOW setter=categoryModeRoute finalOptions=0x%lx",
-              (unsigned long)options);
-    }
-
-    return oCategoryModeRouteOptions(session, cmd, category, mode, policy, options, error);
+                                      AVAudioSessionCategoryOptions options, NSError **error) {
+    if (gCategoryDepth) return oCategoryModeRouteOptions(session, cmd, category, mode, policy, options, error);
+    FBCategoryScope scope;
+    FBAudioDecision decision = FBCategoryDecision(session, category);
+    BOOL yield = decision.policy == FBAudioPolicy::Yield;
+    BOOL ok = oCategoryModeRouteOptions(session, cmd, yield ? AVAudioSessionCategoryAmbient : category,
+                                        yield ? AVAudioSessionModeDefault : mode,
+                                        yield ? AVAudioSessionRouteSharingPolicyDefault : policy,
+                                        FBCategoryOptionsFor(decision, options), error);
+    FBCategoryComplete(session, decision, category, options, ok, error, "categoryModeRoute");
+    return ok;
 }
-
 
 static void FBRestoreAmbientAndRelease(NSString *reason) {
-    if (!gAllowedExclusivePlayback) {
+    if (FBPiPProtectsAudio()) {
+        FBLog(@"RELEASE skipped PiP reason=%@", reason);
+        return;
+    }
+    AVAudioSession *session = AVAudioSession.sharedInstance;
+    // Reconcile the bookkeeping with actual category/options, including
+    // native requests made through an overload we never saw.
+    if (!gAllowedExclusivePlayback && !FBSessionExclusive(session)) {
         FBLog(@"RELEASE skip reason=%@ exclusiveState=NO", reason);
         return;
     }
-
+    FBArmPostReleaseGuard(3.0);
     NSTimeInterval age = NSProcessInfo.processInfo.systemUptime - gLastExclusivePlayback;
-    AVAudioSession *session = AVAudioSession.sharedInstance;
-
     NSError *__autoreleasing categoryError = nil;
     BOOL categoryOK = [session setCategory:AVAudioSessionCategoryAmbient
-                               withOptions:AVAudioSessionCategoryOptionMixWithOthers
-                                     error:&categoryError];
-
+                               withOptions:0 error:&categoryError];
     NSError *__autoreleasing activeError = nil;
     BOOL activeOK = [session setActive:NO
                            withOptions:AVAudioSessionSetActiveOptionNotifyOthersOnDeactivation
                                  error:&activeError];
-
-    gAllowedExclusivePlayback = NO;
+    gAllowedExclusivePlayback = FBSessionExclusive(session) && !activeOK;
+    if (activeOK || !gAllowedExclusivePlayback) gIntentExclusive = false;
     gMediaControllerAppearedAfterPlayback = NO;
-
-    FBLog(@"RELEASE reason=%@ age=%.3f categoryOK=%@ categoryError=%@ activeOK=%@ activeError=%@",
-          reason,
-          age,
-          categoryOK ? @"YES" : @"NO",
-          categoryError ?: @"(null)",
-          activeOK ? @"YES" : @"NO",
-          activeError ?: @"(null)");
+    FBLog(@"RELEASE reason=%@ age=%.3f categoryOK=%d categoryError=%@ activeOK=%d activeError=%@ actual=%@ actualOptions=0x%lx",
+          reason, age, (int)categoryOK, categoryError, (int)activeOK, activeError,
+          session.category, (unsigned long)session.categoryOptions);
 }
-
 static void FBWillResignActive(NSNotification *note) {
     (void)note;
-    gExclusiveBeforeResignActive = gAllowedExclusivePlayback;
-    gEnteredBackgroundAfterResign = NO;
-    FBLog(@"APP willResignActive exclusiveState=%@",
-          gAllowedExclusivePlayback ? @"YES" : @"NO");
+    gExclusiveBeforeResignActive = gIntentExclusive && FBSessionExclusive(AVAudioSession.sharedInstance);
+    gEnteredBackgroundAfterResign = false;
+    (void)FBPiPProtectsAudio();
+    FBLog(@"APP willResignActive exclusiveState=%d", (int)gExclusiveBeforeResignActive.load());
 }
-
 static void FBDidEnterBackground(NSNotification *note) {
     (void)note;
-    gEnteredBackgroundAfterResign = YES;
-    gResumeExclusiveIntentUntil = 0.0;
-    FBLog(@"APP didEnterBackground exclusiveState=%@",
-          gAllowedExclusivePlayback ? @"YES" : @"NO");
-    FBRestoreAmbientAndRelease(@"didEnterBackground");
+    gAppActive = false;
+    gEnteredBackgroundAfterResign = true;
+    FBClearMediaIntent();
+    FBStoryIntentClear(@"background");
+    NSUInteger generation = ++gBackgroundGeneration;
+    // Give native PiP its transition, then protect only active/committing PiP.
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.35 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        if (generation != gBackgroundGeneration || gAppActive) return;
+        FBRestoreAmbientAndRelease(@"didEnterBackground");
+        if (FBPiPProtectsAudio()) {
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.0 * NSEC_PER_SEC)),
+                           dispatch_get_main_queue(), ^{
+                if (generation == gBackgroundGeneration && !gAppActive)
+                    FBRestoreAmbientAndRelease(@"PiP transition recheck");
+            });
+        }
+    });
 }
-
 static void FBDidBecomeActive(NSNotification *note) {
     (void)note;
+    gAppActive = true;
+    ++gBackgroundGeneration;
+    (void)FBPiPProtectsAudio();
+    FBInstallLateHooks();
     NSTimeInterval now = NSProcessInfo.processInfo.systemUptime;
-    BOOL reclaim = gExclusiveBeforeResignActive;
-    if (reclaim) {
-        gResumeExclusiveIntentUntil = now + 2.0;
-        gLastConfirmedTap = now; // remove MixWithOthers on the first resumed Playback setter
-    }
-    FBLog(@"APP didBecomeActive exclusiveState=%@ reclaimExclusive=%@ window=%.1f",
-          gAllowedExclusivePlayback ? @"YES" : @"NO",
-          reclaim ? @"YES" : @"NO",
-          reclaim ? 2.0 : 0.0);
-    gExclusiveBeforeResignActive = NO;
-    gEnteredBackgroundAfterResign = NO;
+    BOOL reclaim = gExclusiveBeforeResignActive && !FBSessionExclusive(AVAudioSession.sharedInstance);
+    if (reclaim) gResumeExclusiveIntentUntil = now + 2.0;
+    FBLog(@"APP didBecomeActive reclaimExclusive=%d pip=%d", (int)reclaim, (int)gPiPHoldingAudio.load());
+    gExclusiveBeforeResignActive = false;
+    gEnteredBackgroundAfterResign = false;
 }
-
 
 static BOOL FBInterestingControllerName(NSString *name) {
     if (name.length == 0) return NO;
@@ -695,36 +697,10 @@ static BOOL FBInterestingControllerName(NSString *name) {
 
 static void FBReleaseOnNewsFeedReturn(NSString *reason) {
     FBStoryIntentClear(@"newsFeedReturn");
-    if (!gAllowedExclusivePlayback) return;
-
-    gLastConfirmedTap = 0.0;
-    gReelsIntentUntil = 0.0;
+    gStoryVisibleSnapshot = false;
+    FBClearMediaIntent();
     FBArmPostReleaseGuard(3.0);
-    FBLog(@"POST-RELEASE GUARD armed seconds=3.0 reason=%@", reason);
-
-    NSTimeInterval age = NSProcessInfo.processInfo.systemUptime - gLastExclusivePlayback;
-    AVAudioSession *session = AVAudioSession.sharedInstance;
-
-    NSError *__autoreleasing categoryError = nil;
-    BOOL categoryOK = [session setCategory:AVAudioSessionCategoryAmbient
-                               withOptions:AVAudioSessionCategoryOptionMixWithOthers
-                                     error:&categoryError];
-
-    NSError *__autoreleasing activeError = nil;
-    BOOL activeOK = [session setActive:NO
-                           withOptions:AVAudioSessionSetActiveOptionNotifyOthersOnDeactivation
-                                 error:&activeError];
-
-    gAllowedExclusivePlayback = NO;
-    gMediaControllerAppearedAfterPlayback = NO;
-
-    FBLog(@"NEWSFEED RELEASE reason=%@ age=%.3f categoryOK=%@ categoryError=%@ activeOK=%@ activeError=%@",
-          reason,
-          age,
-          categoryOK ? @"YES" : @"NO",
-          categoryError ?: @"(null)",
-          activeOK ? @"YES" : @"NO",
-          activeError ?: @"(null)");
+    FBRestoreAmbientAndRelease(reason);
 }
 
 static void hVCViewDidAppear(UIViewController *vc, SEL cmd, BOOL animated) {
@@ -732,9 +708,12 @@ static void hVCViewDidAppear(UIViewController *vc, SEL cmd, BOOL animated) {
 
     NSString *storyProbeName = NSStringFromClass([vc class]);
     if ([storyProbeName isEqualToString:@"FBSnacksViewerViewController"]) {
+        BOOL playbackBeforeViewer = gStoryOpenPlaybackObserved.load();
         if (gStoryProbeViewer != vc) FBStoryIntentClear(@"newViewer");
         gStoryProbeViewer = vc;
-        if (gStoryOpenPlaybackObserved) {
+        gStoryVisibleSnapshot = vc.viewIfLoaded.window != nil;
+        if (playbackBeforeViewer) {
+            gStoryAudioIntentActive = true;
             FBLog(@"STORY OPEN playbackBeforeViewer observed=YES");
         }
         gStoryOpenIntentUntil = 0.0;
@@ -742,24 +721,25 @@ static void hVCViewDidAppear(UIViewController *vc, SEL cmd, BOOL animated) {
         // Opening a Story is explicit navigation; permit initial Playback if
         // Facebook is configured to start Stories with sound.
         // A muted Story normally requests Ambient and does not arm continuity.
-        gStoryEntryIntentUntil = NSProcessInfo.processInfo.systemUptime + 5.0;
+        gStoryEntryIntentUntil = playbackBeforeViewer ? 0.0 : NSProcessInfo.processInfo.systemUptime + 5.0;
         FBLog(@"STORY INTENT entry window=5s");
     }
-    if (!gAllowedExclusivePlayback) return;
-
     NSString *name = NSStringFromClass([vc class]);
 
     if ([name isEqualToString:@"FBNewsFeedViewController"]) {
         NSString *parent = vc.parentViewController ? NSStringFromClass([vc.parentViewController class]) : @"(null)";
         NSString *presenting = vc.presentingViewController ? NSStringFromClass([vc.presentingViewController class]) : @"(null)";
         NSString *navTop = vc.navigationController.topViewController ? NSStringFromClass([vc.navigationController.topViewController class]) : @"(null)";
-        FBLog(@"VC APPEAR class=%@ parent=%@ presenting=%@ navTop=%@ exclusive=YES -> RELEASE",
-              name, parent, presenting, navTop);
-        FBReleaseOnNewsFeedReturn(@"FBNewsFeedViewController viewDidAppear");
+        FBLog(@"VC APPEAR class=%@ parent=%@ presenting=%@ navTop=%@ exclusive=%d",
+              name, parent, presenting, navTop, (int)gAllowedExclusivePlayback.load());
+        // A cold-start Home appearance is not a media exit. Inbound intent
+        // may already be armed while the media destination is being resolved.
+        if (gAllowedExclusivePlayback || FBSessionExclusive(AVAudioSession.sharedInstance) || gMediaControllerAppearedAfterPlayback)
+            FBReleaseOnNewsFeedReturn(@"FBNewsFeedViewController viewDidAppear");
         return;
     }
 
-    if (!FBInterestingControllerName(name)) return;
+    if (!gAllowedExclusivePlayback || !FBInterestingControllerName(name)) return;
 
     gMediaControllerAppearedAfterPlayback = YES;
 
@@ -776,9 +756,11 @@ static void hVCViewDidDisappear(UIViewController *vc, SEL cmd, BOOL animated) {
         if (vc.isBeingDismissed) {
             FBStoryIntentClear(@"viewerDismissed");
             gStoryProbeViewer = nil;
+            gStoryVisibleSnapshot = false;
         }
     }
     oVCViewDidDisappear(vc, cmd, animated);
+    (void)FBStoryViewerVisible();
 
     if (!gAllowedExclusivePlayback) return;
 
@@ -832,6 +814,20 @@ static void FBHook(Class cls, SEL sel, IMP replacement, IMP *original) {
     MSHookMessageEx(cls, sel, replacement, original);
 }
 
+static void FBInstallLateHooks(void) {
+    Class storyBucketClass = objc_getClass("FBSnacksBucketViewController");
+    if (storyBucketClass && !oStoryBucketViewDidDisappear)
+        FBHook(storyBucketClass, @selector(viewDidDisappear:),
+               (IMP)hStoryBucketViewDidDisappear, (IMP *)&oStoryBucketViewDidDisappear);
+    Class delegateClass = objc_getClass("FBBaseAppDelegate");
+    if (!delegateClass) return;
+    if (!oContinueUserActivity)
+        FBHook(delegateClass, @selector(application:continueUserActivity:restorationHandler:),
+               (IMP)hContinueUserActivity, (IMP *)&oContinueUserActivity);
+    if (!oOpenURLWithOptions)
+        FBHook(delegateClass, @selector(application:openURL:options:),
+               (IMP)hOpenURLWithOptions, (IMP *)&oOpenURLWithOptions);
+}
 __attribute__((constructor))
 static void InitFBAudioFix(void) {
     @autoreleasepool {
@@ -841,7 +837,7 @@ static void InitFBAudioFix(void) {
         [NSFileManager.defaultManager createDirectoryAtPath:documents
                                 withIntermediateDirectories:YES attributes:nil error:nil];
         gFBDiagnosticPath = [documents stringByAppendingPathComponent:@"FBAudioFix-Diagnostic.log"];
-        FBLog(@"DIAGNOSTIC START version=0.3.20-probe pid=%d", getpid());
+        FBLog(@"DIAGNOSTIC START version=0.3.21-audio-policy pid=%d fb=%@", getpid(), NSBundle.mainBundle.infoDictionary[@"CFBundleShortVersionString"]);
 
         gTouchStarts = [NSMapTable weakToStrongObjectsMapTable];
         gTouchStartTimes = [NSMapTable weakToStrongObjectsMapTable];
@@ -886,27 +882,7 @@ static void InitFBAudioFix(void) {
                    (IMP)hVCViewDidDisappear, (IMP *)&oVCViewDidDisappear);
         }
 
-        Class storyBucketClass = objc_getClass("FBSnacksBucketViewController");
-        if (storyBucketClass) {
-            FBHook(storyBucketClass, @selector(viewDidDisappear:),
-                   (IMP)hStoryBucketViewDidDisappear,
-                   (IMP *)&oStoryBucketViewDidDisappear);
-        }
-
-        Class delegateClass = objc_getClass("FBBaseAppDelegate");
-        SEL activitySelector = @selector(application:continueUserActivity:restorationHandler:);
-        if (delegateClass && class_getInstanceMethod(delegateClass, activitySelector)) {
-            FBHook(delegateClass, activitySelector, (IMP)hContinueUserActivity,
-                   (IMP *)&oContinueUserActivity);
-        } else {
-        }
-
-        SEL openURLSelector = @selector(application:openURL:options:);
-        if (delegateClass && class_getInstanceMethod(delegateClass, openURLSelector)) {
-            FBHook(delegateClass, openURLSelector, (IMP)hOpenURLWithOptions,
-                   (IMP *)&oOpenURLWithOptions);
-        } else {
-        }
+        FBInstallLateHooks();
 
         Class audioClass = objc_getClass("AVAudioSession");
         if (!audioClass) return;
